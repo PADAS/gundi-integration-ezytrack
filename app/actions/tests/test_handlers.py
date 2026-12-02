@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -351,3 +352,66 @@ async def test_a_vehicle_ezypro_cant_find_is_explained_as_a_missing_vehicle(stat
 
 def test_long_lists_of_vehicle_names_are_shortened():
     assert handlers._names([f"v{i}" for i in range(12)]) == "v0, v1, v2, v3, v4, v5, v6, v7, v8, v9 and 2 more"
+
+
+@pytest.mark.asyncio
+async def test_a_run_stops_sending_at_the_time_limit_and_says_what_is_left(state, client, sent, activity, mocker):
+    mocker.patch.object(handlers, "BATCH_SIZE", 1)
+    clock = iter([0, 0, 0, 0, 999, 999, 999, 999])  # the limit passes after the first batch
+    mocker.patch.object(handlers.time, "monotonic", lambda: next(clock))
+    mocker.patch.object(handlers, "TIME_BUDGET_SECONDS", 10)
+    client.get_history.return_value = [point(3), point(2), point(1)]
+
+    result = await run_pull()
+
+    assert result["observations_sent"] == 1
+    assert result["vehicles_unfinished"] == ["Land Cruiser 1"]
+    assert state.store[("pull_observations", "a1")]["latest_timestamp"] == sent.await_args.kwargs["observations"][0]["recorded_at"]
+    assert activity.await_args.kwargs["title"] == (
+        "Sent 1 new position from 1 of 1 vehicle in Chewore. Stopped early to stay within the time limit. "
+        "1 vehicle still has older positions to send: Land Cruiser 1."
+    )
+
+
+@pytest.mark.asyncio
+async def test_vehicles_are_pulled_side_by_side(state, client, sent, activity):
+    client.get_assets.return_value = [{**ASSET, "id": f"a{i}", "imei": f"imei{i}", "name": f"V{i}"} for i in range(3)]
+    running = 0
+    most_at_once = 0
+
+    async def slow_history(*args):
+        nonlocal running, most_at_once
+        running += 1
+        most_at_once = max(most_at_once, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+        return [point(1)]
+
+    client.get_history.side_effect = slow_history
+
+    result = await run_pull()
+
+    assert most_at_once == 3
+    assert result["observations_sent"] == 3
+    assert result["vehicles_with_new_positions"] == 3
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_send_error_on_one_vehicle_does_not_stop_the_others(state, client, sent, activity):
+    client.get_assets.return_value = [ASSET, {**ASSET, "id": "a2", "imei": "imei2", "name": "Hilux 2"}]
+    calls = 0
+
+    async def send(observations, integration_id):
+        nonlocal calls
+        calls += 1
+        if observations[0]["source"] == ASSET["imei"]:
+            raise RuntimeError("Gundi said no")
+
+    sent.side_effect = send
+
+    result = await run_pull()
+
+    assert result["observations_sent"] == 2
+    assert result["vehicles_with_errors"] == ["Land Cruiser 1"]
+    titles = [c.kwargs["title"] for c in activity.await_args_list]
+    assert "Couldn't send positions for Land Cruiser 1 to Gundi because something went wrong: Gundi said no" in titles

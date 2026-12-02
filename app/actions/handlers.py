@@ -1,4 +1,7 @@
+import asyncio
 import logging
+import time
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Tuple
 
@@ -29,7 +32,13 @@ AUTH_ACTION_ID = "auth"
 PULL_ACTION_ID = "pull_observations"
 SESSION_STATE_ID = "session"
 RUN_LOCK_ID = "run-lock"
-RUN_LOCK_SECONDS = 15 * 60
+# Longer than the runner's own limit (MAX_ACTION_EXECUTION_TIME, 9 minutes), so
+# a lock left by a run that was killed outright clears before long.
+RUN_LOCK_SECONDS = 10 * 60
+# Cloud Run stops a request after 300 s by default. Stop sending new batches
+# well before that and pick up the rest on the next run.
+TIME_BUDGET_SECONDS = 240
+PARALLEL_VEHICLES = 5
 BATCH_SIZE = 200
 MAX_NAMES_IN_LOG = 10
 
@@ -142,7 +151,7 @@ async def _get_session(integration_id: str, client: EzytrackClient, auth: Ezytra
     return await _sign_in(integration_id, client, auth)
 
 
-@action_title("Check Ezypro sign-in")
+@action_title("Ezypro sign-in")
 @action_description(
     "Signs in to Ezypro with the email and password, and lists the vehicles that user can see."
 )
@@ -237,8 +246,17 @@ async def action_pull_observations(integration: Integration, action_config: Pull
         )
 
 
+@dataclass
+class _RunTotals:
+    observations_sent: int = 0
+    vehicles_with_data: int = 0
+    failed_vehicles: List[str] = field(default_factory=list)
+    unfinished_vehicles: List[str] = field(default_factory=list)
+
+
 async def _pull_observations(integration: Integration, action_config: PullObservationsConfig) -> dict:
     integration_id = str(integration.id)
+    deadline = time.monotonic() + TIME_BUDGET_SECONDS
     client = _client(integration)
     auth = _get_auth_config(integration)
 
@@ -255,91 +273,141 @@ async def _pull_observations(integration: Integration, action_config: PullObserv
 
     now = datetime.now(tz=timezone.utc)
     first_run_start = now - timedelta(days=action_config.lookback_days)
-    vehicles_with_data = 0
-    observations_sent = 0
-    failed_vehicles = []
+    totals = _RunTotals()
+    # Sending to Gundi is the slow part, so vehicles are worked on side by side.
+    parallel = asyncio.Semaphore(PARALLEL_VEHICLES)
 
-    for asset in assets:
-        if asset.get("disabled"):
-            continue
-        asset_id = str(asset.get("id"))
-        vehicle_name = asset.get("name") or asset.get("registrationNumber") or asset_id
-        imei = asset.get("imei")
-        if not imei:
-            failed_vehicles.append(vehicle_name)
-            await log_action_activity(
-                integration_id=integration_id,
-                action_id=PULL_ACTION_ID,
-                level=LogLevel.WARNING,
-                title=f"Couldn't get positions for {vehicle_name} because it has no tracking device in Ezypro.",
-            )
-            continue
-        vehicle_state = await state_manager.get_state(
-            integration_id=integration_id, action_id=PULL_ACTION_ID, source_id=asset_id
-        )
-        last_seen = _parse_time(vehicle_state.get("latest_timestamp"))
-        start = max(last_seen, first_run_start) if last_seen else first_run_start
+    async def pull_one(asset: dict):
+        async with parallel:
+            try:
+                await _pull_vehicle(
+                    integration_id, client, token, organisation, asset, first_run_start, now, deadline, totals
+                )
+            except Exception as e:
+                # Keep the other vehicles going, and never leave them running
+                # after this run has ended.
+                vehicle_name = asset.get("name") or asset.get("registrationNumber") or str(asset.get("id"))
+                logger.exception(f"Unexpected error pulling asset {asset.get('id')}")
+                totals.failed_vehicles.append(vehicle_name)
+                await log_action_activity(
+                    integration_id=integration_id,
+                    action_id=PULL_ACTION_ID,
+                    level=LogLevel.ERROR,
+                    title=f"Couldn't send positions for {vehicle_name} to Gundi because something went wrong: {e}",
+                )
 
-        try:
-            points = await client.get_history(token, organisation, imei, start, now)
-        except EzytrackError as e:
-            logger.warning(f"History request failed for asset {asset_id}: {e}")
-            failed_vehicles.append(vehicle_name)
-            await log_action_activity(
-                integration_id=integration_id,
-                action_id=PULL_ACTION_ID,
-                level=LogLevel.WARNING,
-                title=f"Couldn't get positions for {vehicle_name}. {friendly_error(e, missing='vehicle')}",
-            )
-            continue
-
-        observations = []
-        for point in points:
-            observation = transform_point(point, asset)
-            if not observation:
-                continue
-            if last_seen and _parse_time(observation["recorded_at"]) <= last_seen:
-                continue  # Already sent on an earlier run
-            observations.append(observation)
-        if not observations:
-            continue
-
-        # Oldest first, saving progress after each batch, so a run that stops
-        # halfway picks up where it left off instead of sending positions again.
-        observations.sort(key=lambda o: o["recorded_at"])
-        for batch in generate_batches(observations, BATCH_SIZE):
-            await send_observations_to_gundi(observations=batch, integration_id=integration_id)
-            await state_manager.set_state(
-                integration_id=integration_id,
-                action_id=PULL_ACTION_ID,
-                source_id=asset_id,
-                state={"latest_timestamp": batch[-1]["recorded_at"]},
-            )
-        observations_sent += len(observations)
-        vehicles_with_data += 1
+    await asyncio.gather(*(pull_one(asset) for asset in assets if not asset.get("disabled")))
 
     vehicles = _count(len(assets), "vehicle")
-    if observations_sent:
+    if totals.observations_sent:
         title = (
-            f"Sent {_count(observations_sent, 'new position')} from {vehicles_with_data} "
+            f"Sent {_count(totals.observations_sent, 'new position')} from {totals.vehicles_with_data} "
             f"of {vehicles} in {organisation}."
         )
-    elif failed_vehicles:
+    elif totals.failed_vehicles:
         title = f"No positions were sent from {organisation}."
+    elif totals.unfinished_vehicles:
+        title = f"No positions were sent from {organisation} before the time limit."
     else:
         title = f"No new positions from the {vehicles} in {organisation} since the last check."
-    if failed_vehicles:
-        title += f" {len(failed_vehicles)} of {vehicles} had a problem: {_names(failed_vehicles)}."
+    if totals.unfinished_vehicles:
+        title += (
+            f" Stopped early to stay within the time limit. "
+            f"{_count(len(totals.unfinished_vehicles), 'vehicle')} still "
+            f"{'has' if len(totals.unfinished_vehicles) == 1 else 'have'} older positions to send: "
+            f"{_names(totals.unfinished_vehicles)}."
+        )
+    if totals.failed_vehicles:
+        title += f" {len(totals.failed_vehicles)} of {vehicles} had a problem: {_names(totals.failed_vehicles)}."
     await log_action_activity(
         integration_id=integration_id,
         action_id=PULL_ACTION_ID,
-        level=LogLevel.WARNING if failed_vehicles else LogLevel.INFO,
+        level=LogLevel.WARNING if totals.failed_vehicles else LogLevel.INFO,
         title=title,
     )
     return {
         "organisation": organisation,
         "vehicles": len(assets),
-        "vehicles_with_new_positions": vehicles_with_data,
-        "observations_sent": observations_sent,
-        "vehicles_with_errors": failed_vehicles,
+        "vehicles_with_new_positions": totals.vehicles_with_data,
+        "observations_sent": totals.observations_sent,
+        "vehicles_with_errors": totals.failed_vehicles,
+        "vehicles_unfinished": totals.unfinished_vehicles,
     }
+
+
+async def _pull_vehicle(
+    integration_id: str,
+    client: EzytrackClient,
+    token: str,
+    organisation: str,
+    asset: dict,
+    first_run_start: datetime,
+    now: datetime,
+    deadline: float,
+    totals: _RunTotals,
+):
+    asset_id = str(asset.get("id"))
+    vehicle_name = asset.get("name") or asset.get("registrationNumber") or asset_id
+    imei = asset.get("imei")
+    if not imei:
+        totals.failed_vehicles.append(vehicle_name)
+        await log_action_activity(
+            integration_id=integration_id,
+            action_id=PULL_ACTION_ID,
+            level=LogLevel.WARNING,
+            title=f"Couldn't get positions for {vehicle_name} because it has no tracking device in Ezypro.",
+        )
+        return
+    if time.monotonic() >= deadline:
+        totals.unfinished_vehicles.append(vehicle_name)
+        return
+
+    vehicle_state = await state_manager.get_state(
+        integration_id=integration_id, action_id=PULL_ACTION_ID, source_id=asset_id
+    )
+    last_seen = _parse_time(vehicle_state.get("latest_timestamp"))
+    start = max(last_seen, first_run_start) if last_seen else first_run_start
+
+    try:
+        points = await client.get_history(token, organisation, imei, start, now)
+    except EzytrackError as e:
+        logger.warning(f"History request failed for asset {asset_id}: {e}")
+        totals.failed_vehicles.append(vehicle_name)
+        await log_action_activity(
+            integration_id=integration_id,
+            action_id=PULL_ACTION_ID,
+            level=LogLevel.WARNING,
+            title=f"Couldn't get positions for {vehicle_name}. {friendly_error(e, missing='vehicle')}",
+        )
+        return
+
+    observations = []
+    for point in points:
+        observation = transform_point(point, asset)
+        if not observation:
+            continue
+        if last_seen and _parse_time(observation["recorded_at"]) <= last_seen:
+            continue  # Already sent on an earlier run
+        observations.append(observation)
+    if not observations:
+        return
+
+    # Oldest first, saving progress after each batch, so a run that stops
+    # early picks up where it left off instead of sending positions again.
+    observations.sort(key=lambda o: o["recorded_at"])
+    sent = 0
+    for batch in generate_batches(observations, BATCH_SIZE):
+        if time.monotonic() >= deadline:
+            totals.unfinished_vehicles.append(vehicle_name)
+            break
+        await send_observations_to_gundi(observations=batch, integration_id=integration_id)
+        await state_manager.set_state(
+            integration_id=integration_id,
+            action_id=PULL_ACTION_ID,
+            source_id=asset_id,
+            state={"latest_timestamp": batch[-1]["recorded_at"]},
+        )
+        sent += len(batch)
+    if sent:
+        totals.observations_sent += sent
+        totals.vehicles_with_data += 1

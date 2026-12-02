@@ -142,6 +142,7 @@ class EzytrackClient:
         points: List[Dict[str, Any]] = []
         for window_start, window_end in history_windows(start, end):
             page = 1
+            fetched = 0
             while True:
                 body = await self._request(
                     "POST",
@@ -158,8 +159,11 @@ class EzytrackClient:
                 )
                 items = _items(body)
                 points.extend(items)
+                fetched += len(items)
                 total = (body.get("data") or {}).get("totalCount") or 0
-                if not items or page * page_size >= total:
+                # Count what came back, not what was asked for, in case
+                # Ezypro sends fewer rows per page than requested.
+                if not items or fetched >= total:
                     break
                 page += 1
         return points

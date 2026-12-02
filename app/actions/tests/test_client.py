@@ -144,3 +144,16 @@ async def test_sign_in_without_integration_permission_raises_permission_error():
 
     with pytest.raises(EzytrackPermissionError):
         await client.sign_in("a@b.co", "pw")
+
+
+@pytest.mark.asyncio
+async def test_get_history_keeps_paging_when_ezypro_returns_fewer_rows_than_asked():
+    def handler(request):
+        page = json.loads(request.content)["page"]
+        items = [{"id": f"p{page}-{i}"} for i in range(100)] if page <= 3 else []
+        return httpx.Response(200, json={"status": True, "data": {"items": items, "totalCount": 300}})
+
+    end = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    points = await make_client(handler).get_history("tok", "Acme", "imei", end - timedelta(days=1), end, page_size=500)
+
+    assert len(points) == 300
