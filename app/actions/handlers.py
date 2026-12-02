@@ -161,7 +161,14 @@ async def _sign_in(integration_id: str, client: EzytrackClient, auth: EzytrackAu
         integration_id=integration_id,
         action_id=AUTH_ACTION_ID,
         source_id=SESSION_STATE_ID,
-        state={"token": result.token, "email": auth.email.lower(), "organisation": organisation},
+        state={
+            "token": result.token,
+            "email": auth.email.lower(),
+            "organisation": organisation,
+            # What the settings asked for ("" = the user's default), so a
+            # change to that setting, including clearing it, signs in again.
+            "organisation_setting": auth.organisation_name.strip(),
+        },
     )
     return result.token, organisation
 
@@ -175,11 +182,11 @@ async def _get_session(integration_id: str, client: EzytrackClient, auth: Ezytra
     session = await state_manager.get_state(
         integration_id=integration_id, action_id=AUTH_ACTION_ID, source_id=SESSION_STATE_ID
     )
-    wanted_organisation = auth.organisation_name.strip()
     if (
         session.get("token")
+        and session.get("organisation")
         and session.get("email") == auth.email.lower()
-        and (not wanted_organisation or session.get("organisation") == wanted_organisation)
+        and session.get("organisation_setting") == auth.organisation_name.strip()
     ):
         return session["token"], session["organisation"]
     return await _sign_in(integration_id, client, auth)
@@ -422,55 +429,57 @@ async def _pull_vehicle(
             state={"latest_timestamp": timestamp},
         )
 
-    for window_start, window_end in history_windows(start, now, window=HISTORY_CHUNK):
-        if time.monotonic() >= deadline:
-            totals.unfinished_vehicles.append(vehicle_name)
-            break
-        try:
-            points = await client.get_history(token, organisation, imei, window_start, window_end)
-        except EzytrackError as e:
-            logger.warning(f"History request failed for asset {asset_id}: {e}")
-            totals.failed_vehicles.append(vehicle_name)
-            await log_action_activity(
-                integration_id=integration_id,
-                action_id=PULL_ACTION_ID,
-                level=LogLevel.WARNING,
-                title=f"Couldn't get positions for {vehicle_name}. {friendly_error(e, missing='vehicle')}",
-            )
-            break
-
-        observations = []
-        for point in points:
-            observation = transform_point(point, asset)
-            if not observation:
-                continue
-            if last_seen and _parse_time(observation["recorded_at"]) <= last_seen:
-                continue  # Already sent
-            observations.append(observation)
-
-        if not observations:
-            if window_end <= now - LATE_DATA_GRACE:
-                # Nothing that day, and too long ago for late uploads: don't ask again.
-                await save_progress(window_end.isoformat())
-                last_seen = window_end
-            continue
-
-        # Oldest first, saving progress after each batch, so a run that stops
-        # early picks up where it left off instead of sending positions again.
-        observations.sort(key=lambda o: o["recorded_at"])
-        stopped = False
-        for batch in generate_batches(observations, BATCH_SIZE):
+    try:
+        for window_start, window_end in history_windows(start, now, window=HISTORY_CHUNK):
             if time.monotonic() >= deadline:
-                stopped = True
+                totals.unfinished_vehicles.append(vehicle_name)
                 break
-            await send_observations_to_gundi(observations=batch, integration_id=integration_id)
-            await save_progress(batch[-1]["recorded_at"])
-            last_seen = _parse_time(batch[-1]["recorded_at"])
-            sent += len(batch)
-        if stopped:
-            totals.unfinished_vehicles.append(vehicle_name)
-            break
+            try:
+                points = await client.get_history(token, organisation, imei, window_start, window_end)
+            except EzytrackError as e:
+                logger.warning(f"History request failed for asset {asset_id}: {e}")
+                totals.failed_vehicles.append(vehicle_name)
+                await log_action_activity(
+                    integration_id=integration_id,
+                    action_id=PULL_ACTION_ID,
+                    level=LogLevel.WARNING,
+                    title=f"Couldn't get positions for {vehicle_name}. {friendly_error(e, missing='vehicle')}",
+                )
+                break
 
-    if sent:
-        totals.observations_sent += sent
-        totals.vehicles_with_data += 1
+            observations = []
+            for point in points:
+                observation = transform_point(point, asset)
+                if not observation:
+                    continue
+                if last_seen and _parse_time(observation["recorded_at"]) <= last_seen:
+                    continue  # Already sent
+                observations.append(observation)
+
+            if not observations:
+                if window_end <= now - LATE_DATA_GRACE:
+                    # Nothing that day, and too long ago for late uploads: don't ask again.
+                    await save_progress(window_end.isoformat())
+                    last_seen = window_end
+                continue
+
+            # Oldest first, saving progress after each batch, so a run that stops
+            # early picks up where it left off instead of sending positions again.
+            observations.sort(key=lambda o: o["recorded_at"])
+            stopped = False
+            for batch in generate_batches(observations, BATCH_SIZE):
+                if time.monotonic() >= deadline:
+                    stopped = True
+                    break
+                await send_observations_to_gundi(observations=batch, integration_id=integration_id)
+                await save_progress(batch[-1]["recorded_at"])
+                last_seen = _parse_time(batch[-1]["recorded_at"])
+                sent += len(batch)
+            if stopped:
+                totals.unfinished_vehicles.append(vehicle_name)
+                break
+    finally:
+        # Count batches already delivered, even if a later step failed.
+        if sent:
+            totals.observations_sent += sent
+            totals.vehicles_with_data += 1

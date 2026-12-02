@@ -278,7 +278,9 @@ async def test_later_runs_reuse_the_saved_token_and_skip_positions_already_sent(
 
 @pytest.mark.asyncio
 async def test_a_replaced_token_triggers_one_new_sign_in(state, client, sent, activity):
-    state.store[("auth", "session")] = {"token": "old", "email": "fleet@example.org", "organisation": "Chewore"}
+    state.store[("auth", "session")] = {
+        "token": "old", "email": "fleet@example.org", "organisation": "Chewore", "organisation_setting": "",
+    }
     client.get_assets.side_effect = [EzytrackAuthError("expired", 401), [ASSET]]
 
     result = await run_pull()
@@ -302,6 +304,17 @@ async def test_organisation_name_from_settings_wins_over_the_users_default(state
     await run_pull(auth={**AUTH, "organisation_name": "Chewore South"})
 
     assert client.get_assets.await_args.args[1] == "Chewore South"
+
+
+@pytest.mark.asyncio
+async def test_clearing_the_organisation_setting_goes_back_to_the_users_default(state, client, sent, activity):
+    await run_pull(auth={**AUTH, "organisation_name": "Chewore South"})
+    client.sign_in.reset_mock()
+
+    await run_pull(auth={**AUTH, "organisation_name": ""})
+
+    client.sign_in.assert_awaited_once()
+    assert client.get_assets.await_args.args[1] == "Chewore"
 
 
 @pytest.mark.asyncio
@@ -577,3 +590,16 @@ async def test_the_run_lock_is_released_even_when_the_run_fails(state, client, s
         await run_pull()
 
     assert ("pull_observations", "run-lock") not in state.store
+
+
+@pytest.mark.asyncio
+async def test_positions_already_sent_are_counted_when_a_later_batch_fails(state, client, sent, activity, mocker):
+    mocker.patch.object(handlers, "BATCH_SIZE", 1)
+    client.history["default"] = [point(2), point(1)]
+    sent.side_effect = [None, RuntimeError("Gundi said no")]
+
+    result = await run_pull()
+
+    assert result["observations_sent"] == 1
+    assert result["vehicles_with_new_positions"] == 1
+    assert result["vehicles_with_errors"] == ["Land Cruiser 1"]

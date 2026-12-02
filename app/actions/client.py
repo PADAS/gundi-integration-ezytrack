@@ -189,6 +189,12 @@ class EzytrackClient:
                 raise EzytrackConnectionError(f"Could not reach Ezypro: {e}") from e
         body = _json_or_empty(response)
         _raise_for_status(response, body)
+        if not isinstance(body.get("data"), (dict, list)):
+            # Never treat an unreadable answer as "no data": the caller could
+            # move past positions it never received.
+            raise EzytrackError(
+                "Ezypro sent back an answer Gundi couldn't read.", status_code=response.status_code
+            )
         return body
 
 
@@ -201,10 +207,13 @@ def _json_or_empty(response: httpx.Response) -> dict:
 
 
 def _items(body: dict) -> List[Dict[str, Any]]:
-    data = body.get("data") or {}
-    if isinstance(data, list):
-        return data
-    return data.get("items") or []
+    data = body.get("data")
+    items = data if isinstance(data, list) else data.get("items", [])
+    if items is None:
+        return []
+    if not isinstance(items, list):
+        raise EzytrackError("Ezypro sent back an answer Gundi couldn't read.")
+    return items
 
 
 def _raise_for_status(response: httpx.Response, body: dict) -> None:

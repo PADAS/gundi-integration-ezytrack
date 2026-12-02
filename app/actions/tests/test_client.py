@@ -178,3 +178,21 @@ async def test_an_unreachable_ezypro_raises_a_connection_error():
 
     with pytest.raises(EzytrackConnectionError):
         await make_client(handler).get_assets("tok", "Acme")
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [
+    httpx.Response(200, text="<html>maintenance</html>"),
+    httpx.Response(200, json=["not", "an", "object"]),
+    httpx.Response(200, json={"status": True}),
+    httpx.Response(200, json={"status": True, "data": {"items": "oops", "totalCount": 1}}),
+])
+async def test_an_unreadable_history_answer_is_an_error_not_an_empty_day(response):
+    client = make_client(lambda request: response)
+
+    with pytest.raises(EzytrackError):
+        await client.get_history(
+            "tok", "Acme", "imei1",
+            datetime(2026, 11, 1, tzinfo=timezone.utc), datetime(2026, 11, 2, tzinfo=timezone.utc),
+        )
