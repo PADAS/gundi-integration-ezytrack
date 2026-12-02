@@ -910,3 +910,18 @@ def test_register_cli_passes_the_description_through(mocker):
     assert kwargs["type_slug"] == "x_tracker"
     assert kwargs["type_name"] is None
     assert kwargs["type_description"] == "X Tracker collars, via the X Tracker cloud API"
+
+
+def test_action_description_uses_the_decorator_text_when_set():
+    from app.actions.core import action_description
+    from app.services.self_registration import _action_description
+
+    @action_description("Gets vehicle positions.")
+    async def action_pull(integration, action_config):
+        pass
+
+    async def action_other(integration, action_config):
+        pass
+
+    assert _action_description(action_pull) == "Gets vehicle positions."
+    assert _action_description(action_other) is None

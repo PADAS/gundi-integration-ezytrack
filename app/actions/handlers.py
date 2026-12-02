@@ -1,0 +1,292 @@
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Optional, Tuple
+
+from gundi_core.events import LogLevel
+from gundi_core.schemas.v2 import Integration
+
+from app.actions.client import (
+    DEFAULT_BASE_URL,
+    EzytrackAuthError,
+    EzytrackClient,
+    EzytrackError,
+    EzytrackNotFoundError,
+    EzytrackPermissionError,
+    EzytrackTwoFactorRequired,
+)
+from app.actions.configurations import EzytrackAuthConfig, PullObservationsConfig
+from app.actions.core import action_description, action_title
+from app.services.action_scheduler import crontab_schedule
+from app.services.activity_logger import activity_logger, log_action_activity
+from app.services.gundi import send_observations_to_gundi
+from app.services.state import IntegrationStateManager
+from app.services.utils import find_config_for_action, generate_batches
+
+logger = logging.getLogger(__name__)
+
+AUTH_ACTION_ID = "auth"
+PULL_ACTION_ID = "pull_observations"
+SESSION_STATE_ID = "session"
+BATCH_SIZE = 200
+
+state_manager = IntegrationStateManager()
+
+
+class EzytrackSetupError(Exception):
+    """A problem the person setting up the integration needs to fix."""
+
+
+def friendly_error(error: Exception) -> str:
+    """Plain-English explanation of an Ezypro error, for the portal activity log."""
+    if isinstance(error, EzytrackTwoFactorRequired):
+        return (
+            "Ezypro asked for a sign-in code, because two-factor sign-in is on for this user. "
+            "Turn it off for the Ezypro user Gundi uses."
+        )
+    if isinstance(error, EzytrackAuthError):
+        return "Ezypro didn't accept the email and password. Check them in the sign-in settings."
+    if isinstance(error, EzytrackPermissionError):
+        return (
+            "This Ezypro user isn't allowed to share data. "
+            "Tick Integration View for the user in Ezypro."
+        )
+    if isinstance(error, EzytrackNotFoundError):
+        return (
+            "Ezypro couldn't find the organisation. "
+            "Check the organisation name in the sign-in settings."
+        )
+    if isinstance(error, EzytrackError):
+        return f"Ezypro sent back an error: {error.message}"
+    return str(error)
+
+
+def _client(integration: Integration) -> EzytrackClient:
+    base_url = str(integration.base_url or "")
+    if "ezytrack" not in base_url:
+        # Integrations created without an Ezypro address use the public one.
+        base_url = DEFAULT_BASE_URL
+    return EzytrackClient(base_url=base_url)
+
+
+def _get_auth_config(integration: Integration) -> EzytrackAuthConfig:
+    config = find_config_for_action(integration.configurations, AUTH_ACTION_ID)
+    if not config or not config.data:
+        raise EzytrackSetupError(
+            "Couldn't get positions because the Ezypro sign-in settings are missing. "
+            "Add the email and password in the sign-in settings."
+        )
+    return EzytrackAuthConfig.parse_obj(config.data)
+
+
+async def _sign_in(integration_id: str, client: EzytrackClient, auth: EzytrackAuthConfig) -> Tuple[str, str]:
+    """Sign in to Ezypro, keep the new token, and return (token, organisation)."""
+    result = await client.sign_in(auth.email, auth.password.get_secret_value())
+    organisation = auth.organisation_name.strip() or result.organisation_name
+    if not organisation:
+        raise EzytrackSetupError(
+            "Couldn't work out which Ezypro organisation to read. "
+            "Add the organisation name in the sign-in settings."
+        )
+    await state_manager.set_state(
+        integration_id=integration_id,
+        action_id=AUTH_ACTION_ID,
+        source_id=SESSION_STATE_ID,
+        state={"token": result.token, "email": auth.email.lower(), "organisation": organisation},
+    )
+    return result.token, organisation
+
+
+async def _get_session(integration_id: str, client: EzytrackClient, auth: EzytrackAuthConfig) -> Tuple[str, str]:
+    """Reuse the saved token when it belongs to the same user, otherwise sign in.
+
+    Ezypro tokens don't expire, and every sign-in replaces the previous token,
+    so signing in on every run is avoided on purpose.
+    """
+    session = await state_manager.get_state(
+        integration_id=integration_id, action_id=AUTH_ACTION_ID, source_id=SESSION_STATE_ID
+    )
+    wanted_organisation = auth.organisation_name.strip()
+    if (
+        session.get("token")
+        and session.get("email") == auth.email.lower()
+        and (not wanted_organisation or session.get("organisation") == wanted_organisation)
+    ):
+        return session["token"], session["organisation"]
+    return await _sign_in(integration_id, client, auth)
+
+
+@action_title("Check Ezypro sign-in")
+@action_description(
+    "Signs in to Ezypro with the email and password, and lists the vehicles that user can see."
+)
+async def action_auth(integration: Integration, action_config: EzytrackAuthConfig):
+    client = _client(integration)
+    try:
+        token, organisation = await _sign_in(str(integration.id), client, action_config)
+        assets = await client.get_assets(token, organisation)
+    except (EzytrackError, EzytrackSetupError) as e:
+        return {"valid_credentials": False, "message": friendly_error(e)}
+    names = [a.get("name") or a.get("registrationNumber") or a.get("id") for a in assets]
+    return {
+        "valid_credentials": True,
+        "message": f"Signed in to Ezypro. Found {len(assets)} vehicles in {organisation}.",
+        "organisation": organisation,
+        "vehicles": names,
+    }
+
+
+def _parse_time(value) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def transform_point(point: dict, asset: dict) -> Optional[dict]:
+    """Turn one Ezypro GPS point into a Gundi observation, or None if it has no position."""
+    latitude, longitude = point.get("latitude"), point.get("longitude")
+    recorded_at = _parse_time(point.get("timestamp"))
+    if latitude is None or longitude is None or recorded_at is None:
+        return None
+    additional = {
+        "speed_kmph": point.get("speed"),
+        "heading": point.get("angle"),
+        "altitude": point.get("altitude"),
+        "ignition": point.get("ignition"),
+        "is_running": point.get("isRunning"),
+        "odometer_km": point.get("odometer"),
+        "fuel_litres": point.get("fuelLitres"),
+        "battery_level": point.get("batteryLevel"),
+        "registration_number": asset.get("registrationNumber"),
+        "asset_type": asset.get("assetType"),
+        "department": asset.get("department"),
+        "ezypro_asset_id": asset.get("id"),
+    }
+    return {
+        "source": asset.get("imei") or point.get("imei") or asset.get("id"),
+        "source_name": asset.get("name") or asset.get("registrationNumber") or asset.get("imei"),
+        "type": "tracking-device",
+        "subject_type": "vehicle",
+        "recorded_at": recorded_at.isoformat(),
+        "location": {"lat": latitude, "lon": longitude},
+        "additional": {k: v for k, v in additional.items() if v not in (None, "")},
+    }
+
+
+@action_title("Get vehicle positions")
+@action_description(
+    "Gets the latest GPS positions of every vehicle in Ezypro and sends them to Gundi."
+)
+@crontab_schedule("*/5 * * * *")
+@activity_logger()
+async def action_pull_observations(integration: Integration, action_config: PullObservationsConfig):
+    integration_id = str(integration.id)
+    client = _client(integration)
+    auth = _get_auth_config(integration)
+
+    try:
+        token, organisation = await _get_session(integration_id, client, auth)
+        try:
+            assets = await client.get_assets(token, organisation)
+        except EzytrackAuthError:
+            # The saved token was replaced by another sign-in. Sign in once more.
+            token, organisation = await _sign_in(integration_id, client, auth)
+            assets = await client.get_assets(token, organisation)
+    except EzytrackError as e:
+        raise EzytrackSetupError(f"Couldn't get vehicles from Ezypro. {friendly_error(e)}") from e
+
+    now = datetime.now(tz=timezone.utc)
+    first_run_start = now - timedelta(days=action_config.lookback_days)
+    vehicles_with_data = 0
+    observations_sent = 0
+    failed_vehicles = []
+
+    for asset in assets:
+        if asset.get("disabled"):
+            continue
+        asset_id = str(asset.get("id"))
+        vehicle_name = asset.get("name") or asset.get("registrationNumber") or asset_id
+        imei = asset.get("imei")
+        if not imei:
+            failed_vehicles.append(vehicle_name)
+            await log_action_activity(
+                integration_id=integration_id,
+                action_id=PULL_ACTION_ID,
+                level=LogLevel.WARNING,
+                title=f"Couldn't get positions for {vehicle_name} because it has no tracking device in Ezypro.",
+            )
+            continue
+        vehicle_state = await state_manager.get_state(
+            integration_id=integration_id, action_id=PULL_ACTION_ID, source_id=asset_id
+        )
+        last_seen = _parse_time(vehicle_state.get("latest_timestamp"))
+        start = max(last_seen, first_run_start) if last_seen else first_run_start
+
+        try:
+            points = await client.get_history(token, organisation, imei, start, now)
+        except EzytrackError as e:
+            logger.warning(f"History request failed for asset {asset_id}: {e}")
+            failed_vehicles.append(vehicle_name)
+            await log_action_activity(
+                integration_id=integration_id,
+                action_id=PULL_ACTION_ID,
+                level=LogLevel.WARNING,
+                title=f"Couldn't get positions for {vehicle_name}. {friendly_error(e)}",
+            )
+            continue
+
+        observations = []
+        latest = last_seen
+        for point in points:
+            observation = transform_point(point, asset)
+            if not observation:
+                continue
+            recorded_at = _parse_time(observation["recorded_at"])
+            if last_seen and recorded_at <= last_seen:
+                continue  # Already sent on an earlier run
+            observations.append(observation)
+            latest = max(latest, recorded_at) if latest else recorded_at
+
+        if not observations:
+            continue
+
+        for batch in generate_batches(observations, BATCH_SIZE):
+            await send_observations_to_gundi(observations=batch, integration_id=integration_id)
+        observations_sent += len(observations)
+        vehicles_with_data += 1
+        await state_manager.set_state(
+            integration_id=integration_id,
+            action_id=PULL_ACTION_ID,
+            source_id=asset_id,
+            state={"latest_timestamp": latest.isoformat()},
+        )
+
+    if observations_sent:
+        title = (
+            f"Sent {observations_sent} new positions from {vehicles_with_data} "
+            f"of {len(assets)} vehicles in {organisation}."
+        )
+    elif failed_vehicles:
+        title = f"No positions were sent from {organisation}."
+    else:
+        title = f"No new positions from the {len(assets)} vehicles in {organisation} since the last check."
+    if failed_vehicles:
+        title += f" {len(failed_vehicles)} of {len(assets)} vehicles had a problem: {', '.join(failed_vehicles)}."
+    await log_action_activity(
+        integration_id=integration_id,
+        action_id=PULL_ACTION_ID,
+        level=LogLevel.WARNING if failed_vehicles else LogLevel.INFO,
+        title=title,
+    )
+    return {
+        "organisation": organisation,
+        "vehicles": len(assets),
+        "vehicles_with_new_positions": vehicles_with_data,
+        "observations_sent": observations_sent,
+        "vehicles_with_errors": failed_vehicles,
+    }
