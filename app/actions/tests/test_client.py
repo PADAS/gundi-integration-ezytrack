@@ -157,3 +157,24 @@ async def test_get_history_keeps_paging_when_ezypro_returns_fewer_rows_than_aske
     points = await make_client(handler).get_history("tok", "Acme", "imei", end - timedelta(days=1), end, page_size=500)
 
     assert len(points) == 300
+
+
+def test_history_windows_can_be_smaller_but_never_over_31_days():
+    end = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+    daily = history_windows(end - timedelta(days=3), end, window=timedelta(days=1))
+    capped = history_windows(end - timedelta(days=40), end, window=timedelta(days=90))
+
+    assert [w_end - w_start for w_start, w_end in daily] == [timedelta(days=1)] * 3
+    assert all(w_end - w_start <= timedelta(days=31) for w_start, w_end in capped)
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_ezypro_raises_a_connection_error():
+    from app.actions.client import EzytrackConnectionError
+
+    def handler(request):
+        raise httpx.ReadTimeout("slow")
+
+    with pytest.raises(EzytrackConnectionError):
+        await make_client(handler).get_assets("tok", "Acme")

@@ -13,15 +13,25 @@ from app.actions.client import (
     DEFAULT_BASE_URL,
     EzytrackAuthError,
     EzytrackClient,
+    EzytrackConnectionError,
     EzytrackError,
     EzytrackNotFoundError,
     EzytrackPermissionError,
     EzytrackTwoFactorRequired,
+    history_windows,
 )
 from app.actions.configurations import EzytrackAuthConfig, PullObservationsConfig
 from app.actions.core import action_description, action_title
 from app.services.action_scheduler import crontab_schedule
 from app.services.activity_logger import activity_logger, log_action_activity
+from app.services.errors import (
+    IntegrationAuthError,
+    IntegrationBadResponseError,
+    IntegrationConfigurationError,
+    IntegrationConnectionError,
+    IntegrationError,
+    IntegrationRateLimitError,
+)
 from app.services.gundi import send_observations_to_gundi
 from app.services.state import IntegrationStateManager
 from app.services.utils import find_config_for_action, generate_batches
@@ -39,14 +49,16 @@ RUN_LOCK_SECONDS = 10 * 60
 # well before that and pick up the rest on the next run.
 TIME_BUDGET_SECONDS = 240
 PARALLEL_VEHICLES = 5
+# History is fetched and sent one day at a time, oldest first, so every run
+# makes progress even on a long backlog.
+HISTORY_CHUNK = timedelta(days=1)
+# A day with no positions is only skipped for good once it is this old, in
+# case a device uploads stored positions late.
+LATE_DATA_GRACE = timedelta(days=7)
 BATCH_SIZE = 200
 MAX_NAMES_IN_LOG = 10
 
 state_manager = IntegrationStateManager()
-
-
-class EzytrackSetupError(Exception):
-    """A problem the person setting up the integration needs to fix."""
 
 
 def _count(number: int, word: str) -> str:
@@ -89,6 +101,28 @@ def friendly_error(error: Exception, missing: str = "organisation") -> str:
     return str(error)
 
 
+def as_integration_error(error: EzytrackError, prefix: str = "", missing: str = "organisation") -> IntegrationError:
+    """The runner's shared error type for an Ezypro failure, with a plain-English message.
+
+    The shared types tell the runner which failures are worth retrying
+    (connection problems, 429, 5xx) and which status to show the portal.
+    """
+    text = f"{prefix} {friendly_error(error, missing=missing)}".strip()
+    if isinstance(error, EzytrackTwoFactorRequired):
+        return IntegrationConfigurationError(text)
+    if isinstance(error, EzytrackPermissionError):
+        return IntegrationAuthError(text, status_code=403)
+    if isinstance(error, EzytrackAuthError):
+        return IntegrationAuthError(text, status_code=401)
+    if isinstance(error, EzytrackNotFoundError) and missing == "organisation":
+        return IntegrationConfigurationError(text)
+    if isinstance(error, EzytrackConnectionError):
+        return IntegrationConnectionError(text)
+    if error.status_code == 429:
+        return IntegrationRateLimitError(text, status_code=429)
+    return IntegrationBadResponseError(text, status_code=error.status_code)
+
+
 def _client(integration: Integration) -> EzytrackClient:
     base_url = str(integration.base_url or "")
     if "ezytrack" not in base_url:
@@ -100,7 +134,7 @@ def _client(integration: Integration) -> EzytrackClient:
 def _get_auth_config(integration: Integration) -> EzytrackAuthConfig:
     config = find_config_for_action(integration.configurations, AUTH_ACTION_ID)
     if not config or not config.data:
-        raise EzytrackSetupError(
+        raise IntegrationConfigurationError(
             "Couldn't get positions because the Ezypro sign-in settings are missing. "
             "Add the email and password in the sign-in settings."
         )
@@ -108,7 +142,7 @@ def _get_auth_config(integration: Integration) -> EzytrackAuthConfig:
         return EzytrackAuthConfig.parse_obj(config.data)
     except pydantic.ValidationError as e:
         fields = ", ".join(str(err["loc"][0]).replace("_", " ") for err in e.errors())
-        raise EzytrackSetupError(
+        raise IntegrationConfigurationError(
             f"Couldn't get positions because the Ezypro sign-in settings are incomplete ({fields}). "
             "Fill them in the sign-in settings."
         ) from e
@@ -119,7 +153,7 @@ async def _sign_in(integration_id: str, client: EzytrackClient, auth: EzytrackAu
     result = await client.sign_in(auth.email, auth.password.get_secret_value())
     organisation = auth.organisation_name.strip() or result.organisation_name
     if not organisation:
-        raise EzytrackSetupError(
+        raise IntegrationConfigurationError(
             "Couldn't work out which Ezypro organisation to read. "
             "Add the organisation name in the sign-in settings."
         )
@@ -160,8 +194,8 @@ async def action_auth(integration: Integration, action_config: EzytrackAuthConfi
     try:
         token, organisation = await _sign_in(str(integration.id), client, action_config)
         assets = await client.get_assets(token, organisation)
-    except (EzytrackError, EzytrackSetupError) as e:
-        return {"valid_credentials": False, "message": friendly_error(e)}
+    except EzytrackError as e:
+        raise as_integration_error(e) from e
     names = [a.get("name") or a.get("registrationNumber") or a.get("id") for a in assets]
     return {
         "valid_credentials": True,
@@ -269,7 +303,7 @@ async def _pull_observations(integration: Integration, action_config: PullObserv
             token, organisation = await _sign_in(integration_id, client, auth)
             assets = await client.get_assets(token, organisation)
     except EzytrackError as e:
-        raise EzytrackSetupError(f"Couldn't get vehicles from Ezypro. {friendly_error(e)}") from e
+        raise as_integration_error(e, prefix="Couldn't get vehicles from Ezypro.") from e
 
     now = datetime.now(tz=timezone.utc)
     first_run_start = now - timedelta(days=action_config.lookback_days)
@@ -296,7 +330,16 @@ async def _pull_observations(integration: Integration, action_config: PullObserv
                     title=f"Couldn't send positions for {vehicle_name} to Gundi because something went wrong: {e}",
                 )
 
-    await asyncio.gather(*(pull_one(asset) for asset in assets if not asset.get("disabled")))
+    tasks = [asyncio.ensure_future(pull_one(asset)) for asset in assets if not asset.get("disabled")]
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        # Stop every vehicle before leaving, so nothing keeps sending or
+        # saving progress after the run lock is released.
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
     vehicles = _count(len(assets), "vehicle")
     if totals.observations_sent:
@@ -311,10 +354,10 @@ async def _pull_observations(integration: Integration, action_config: PullObserv
     else:
         title = f"No new positions from the {vehicles} in {organisation} since the last check."
     if totals.unfinished_vehicles:
+        unfinished = len(totals.unfinished_vehicles)
         title += (
             f" Stopped early to stay within the time limit. "
-            f"{_count(len(totals.unfinished_vehicles), 'vehicle')} still "
-            f"{'has' if len(totals.unfinished_vehicles) == 1 else 'have'} older positions to send: "
+            f"{_count(unfinished, 'vehicle')} {'wasn' if unfinished == 1 else 'weren'}'t fully checked: "
             f"{_names(totals.unfinished_vehicles)}."
         )
     if totals.failed_vehicles:
@@ -365,49 +408,69 @@ async def _pull_vehicle(
     vehicle_state = await state_manager.get_state(
         integration_id=integration_id, action_id=PULL_ACTION_ID, source_id=asset_id
     )
+    # Resume from the vehicle's last position. The lookback only applies to
+    # vehicles that have never been pulled.
     last_seen = _parse_time(vehicle_state.get("latest_timestamp"))
-    start = max(last_seen, first_run_start) if last_seen else first_run_start
-
-    try:
-        points = await client.get_history(token, organisation, imei, start, now)
-    except EzytrackError as e:
-        logger.warning(f"History request failed for asset {asset_id}: {e}")
-        totals.failed_vehicles.append(vehicle_name)
-        await log_action_activity(
-            integration_id=integration_id,
-            action_id=PULL_ACTION_ID,
-            level=LogLevel.WARNING,
-            title=f"Couldn't get positions for {vehicle_name}. {friendly_error(e, missing='vehicle')}",
-        )
-        return
-
-    observations = []
-    for point in points:
-        observation = transform_point(point, asset)
-        if not observation:
-            continue
-        if last_seen and _parse_time(observation["recorded_at"]) <= last_seen:
-            continue  # Already sent on an earlier run
-        observations.append(observation)
-    if not observations:
-        return
-
-    # Oldest first, saving progress after each batch, so a run that stops
-    # early picks up where it left off instead of sending positions again.
-    observations.sort(key=lambda o: o["recorded_at"])
+    start = last_seen or first_run_start
     sent = 0
-    for batch in generate_batches(observations, BATCH_SIZE):
-        if time.monotonic() >= deadline:
-            totals.unfinished_vehicles.append(vehicle_name)
-            break
-        await send_observations_to_gundi(observations=batch, integration_id=integration_id)
+
+    async def save_progress(timestamp: str):
         await state_manager.set_state(
             integration_id=integration_id,
             action_id=PULL_ACTION_ID,
             source_id=asset_id,
-            state={"latest_timestamp": batch[-1]["recorded_at"]},
+            state={"latest_timestamp": timestamp},
         )
-        sent += len(batch)
+
+    for window_start, window_end in history_windows(start, now, window=HISTORY_CHUNK):
+        if time.monotonic() >= deadline:
+            totals.unfinished_vehicles.append(vehicle_name)
+            break
+        try:
+            points = await client.get_history(token, organisation, imei, window_start, window_end)
+        except EzytrackError as e:
+            logger.warning(f"History request failed for asset {asset_id}: {e}")
+            totals.failed_vehicles.append(vehicle_name)
+            await log_action_activity(
+                integration_id=integration_id,
+                action_id=PULL_ACTION_ID,
+                level=LogLevel.WARNING,
+                title=f"Couldn't get positions for {vehicle_name}. {friendly_error(e, missing='vehicle')}",
+            )
+            break
+
+        observations = []
+        for point in points:
+            observation = transform_point(point, asset)
+            if not observation:
+                continue
+            if last_seen and _parse_time(observation["recorded_at"]) <= last_seen:
+                continue  # Already sent
+            observations.append(observation)
+
+        if not observations:
+            if window_end <= now - LATE_DATA_GRACE:
+                # Nothing that day, and too long ago for late uploads: don't ask again.
+                await save_progress(window_end.isoformat())
+                last_seen = window_end
+            continue
+
+        # Oldest first, saving progress after each batch, so a run that stops
+        # early picks up where it left off instead of sending positions again.
+        observations.sort(key=lambda o: o["recorded_at"])
+        stopped = False
+        for batch in generate_batches(observations, BATCH_SIZE):
+            if time.monotonic() >= deadline:
+                stopped = True
+                break
+            await send_observations_to_gundi(observations=batch, integration_id=integration_id)
+            await save_progress(batch[-1]["recorded_at"])
+            last_seen = _parse_time(batch[-1]["recorded_at"])
+            sent += len(batch)
+        if stopped:
+            totals.unfinished_vehicles.append(vehicle_name)
+            break
+
     if sent:
         totals.observations_sent += sent
         totals.vehicles_with_data += 1

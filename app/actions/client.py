@@ -35,6 +35,10 @@ class EzytrackError(Exception):
         self.status_code = status_code
 
 
+class EzytrackConnectionError(EzytrackError):
+    """Ezypro could not be reached (no answer, timeout, connection refused)."""
+
+
 class EzytrackAuthError(EzytrackError):
     """Ezypro did not accept the credentials or the token (sign-in failed or 401)."""
 
@@ -64,12 +68,16 @@ def _format_time(value: datetime) -> str:
     return value.strftime("%Y-%m-%dT%H:%M:%S.") + f"{value.microsecond // 1000:03d}Z"
 
 
-def history_windows(start: datetime, end: datetime) -> List[tuple]:
-    """Split [start, end] into windows Ezypro accepts (31 days at most each)."""
+def history_windows(start: datetime, end: datetime, window: timedelta = MAX_HISTORY_WINDOW) -> List[tuple]:
+    """Split [start, end] into consecutive windows, oldest first.
+
+    Ezypro accepts 31 days at most per request, so `window` is capped there.
+    """
+    window = min(window, MAX_HISTORY_WINDOW)
     windows = []
     window_start = start
     while window_start < end:
-        window_end = min(window_start + MAX_HISTORY_WINDOW, end)
+        window_end = min(window_start + window, end)
         windows.append((window_start, window_end))
         window_start = window_end
     return windows
@@ -98,8 +106,8 @@ class EzytrackClient:
                     f"{self.base_url}/auth",
                     json={"email": email, "password": password},
                 )
-            except httpx.HTTPError as e:
-                raise EzytrackError(f"Could not reach Ezypro: {e}") from e
+            except httpx.TransportError as e:
+                raise EzytrackConnectionError(f"Could not reach Ezypro: {e}") from e
 
         body = _json_or_empty(response)
         if response.status_code in (400, 401):
@@ -177,8 +185,8 @@ class EzytrackClient:
                 response = await http.request(
                     method, url, json=json, headers={"Authorization": f"Bearer {token}"}
                 )
-            except httpx.HTTPError as e:
-                raise EzytrackError(f"Could not reach Ezypro: {e}") from e
+            except httpx.TransportError as e:
+                raise EzytrackConnectionError(f"Could not reach Ezypro: {e}") from e
         body = _json_or_empty(response)
         _raise_for_status(response, body)
         return body
