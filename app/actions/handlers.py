@@ -4,6 +4,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Tuple
+from urllib.parse import urlparse
 
 import pydantic
 from gundi_core.events import LogLevel
@@ -123,10 +124,20 @@ def as_integration_error(error: EzytrackError, prefix: str = "", missing: str = 
     return IntegrationBadResponseError(text, status_code=error.status_code)
 
 
+EZYPRO_DOMAIN = "ezytrack.co.zw"
+
+
+def _is_ezypro_address(url: str) -> bool:
+    """Only EzyTrack's own https servers get the Ezypro email and password."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and (host == EZYPRO_DOMAIN or host.endswith("." + EZYPRO_DOMAIN))
+
+
 def _client(integration: Integration) -> EzytrackClient:
     base_url = str(integration.base_url or "")
-    if "ezytrack" not in base_url:
-        # Integrations created without an Ezypro address use the public one.
+    if not _is_ezypro_address(base_url):
+        # No address, or one that isn't EzyTrack's: use the public Ezypro address.
         base_url = DEFAULT_BASE_URL
     return EzytrackClient(base_url=base_url)
 

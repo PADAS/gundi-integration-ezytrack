@@ -612,3 +612,17 @@ def test_batches_never_split_positions_with_the_same_time():
     batches = list(handlers._batches_by_time(observations, 2))
 
     assert [[o["recorded_at"] for o in b] for b in batches] == [["t1", "t2", "t2", "t2"], ["t3"]]
+
+
+@pytest.mark.parametrize("base_url, expected", [
+    (None, "https://ezytrack-api.ezytrack.co.zw/api/v1"),
+    ("https://ezytrack-api.ezytrack.co.zw/api/v1", "https://ezytrack-api.ezytrack.co.zw/api/v1"),
+    ("https://staging.ezytrack.co.zw/api/v1/", "https://staging.ezytrack.co.zw/api/v1"),
+    ("https://evil.example.com/ezytrack", "https://ezytrack-api.ezytrack.co.zw/api/v1"),
+    ("https://ezytrack.co.zw.evil.com/api/v1", "https://ezytrack-api.ezytrack.co.zw/api/v1"),
+    ("http://ezytrack-api.ezytrack.co.zw/api/v1", "https://ezytrack-api.ezytrack.co.zw/api/v1"),
+])
+def test_credentials_only_go_to_ezytracks_own_servers(base_url, expected):
+    integration = SimpleNamespace(base_url=base_url)
+
+    assert handlers._client(integration).base_url == expected
