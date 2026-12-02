@@ -208,9 +208,9 @@ def _json_or_empty(response: httpx.Response) -> dict:
 
 def _items(body: dict) -> List[Dict[str, Any]]:
     data = body.get("data")
-    items = data if isinstance(data, list) else data.get("items", [])
-    if items is None:
-        return []
+    # Ezypro always sends "items" (an empty list when there is nothing), so a
+    # missing or null list is an unreadable answer, not an empty one.
+    items = data if isinstance(data, list) else data.get("items")
     if not isinstance(items, list):
         raise EzytrackError("Ezypro sent back an answer Gundi couldn't read.")
     return items

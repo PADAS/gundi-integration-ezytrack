@@ -603,3 +603,12 @@ async def test_positions_already_sent_are_counted_when_a_later_batch_fails(state
     assert result["observations_sent"] == 1
     assert result["vehicles_with_new_positions"] == 1
     assert result["vehicles_with_errors"] == ["Land Cruiser 1"]
+
+
+def test_batches_never_split_positions_with_the_same_time():
+    times = ["t1", "t2", "t2", "t2", "t3"]
+    observations = [{"recorded_at": t} for t in times]
+
+    batches = list(handlers._batches_by_time(observations, 2))
+
+    assert [[o["recorded_at"] for o in b] for b in batches] == [["t1", "t2", "t2", "t2"], ["t3"]]

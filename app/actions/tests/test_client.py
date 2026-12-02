@@ -187,6 +187,8 @@ async def test_an_unreachable_ezypro_raises_a_connection_error():
     httpx.Response(200, json=["not", "an", "object"]),
     httpx.Response(200, json={"status": True}),
     httpx.Response(200, json={"status": True, "data": {"items": "oops", "totalCount": 1}}),
+    httpx.Response(200, json={"status": True, "data": {"totalCount": 12}}),
+    httpx.Response(200, json={"status": True, "data": {"items": None, "totalCount": 12}}),
 ])
 async def test_an_unreadable_history_answer_is_an_error_not_an_empty_day(response):
     client = make_client(lambda request: response)

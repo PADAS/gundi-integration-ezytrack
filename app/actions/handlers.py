@@ -34,7 +34,7 @@ from app.services.errors import (
 )
 from app.services.gundi import send_observations_to_gundi
 from app.services.state import IntegrationStateManager
-from app.services.utils import find_config_for_action, generate_batches
+from app.services.utils import find_config_for_action
 
 logger = logging.getLogger(__name__)
 
@@ -210,6 +210,22 @@ async def action_auth(integration: Integration, action_config: EzytrackAuthConfi
         "organisation": organisation,
         "vehicles": names,
     }
+
+
+def _batches_by_time(observations: List[dict], size: int):
+    """Batches of about `size`, never splitting positions with the same time.
+
+    Progress is saved as the last time sent, so a batch boundary between two
+    positions with the same time could skip the second one on the next run.
+    """
+    batch: List[dict] = []
+    for observation in observations:
+        if len(batch) >= size and observation["recorded_at"] != batch[-1]["recorded_at"]:
+            yield batch
+            batch = []
+        batch.append(observation)
+    if batch:
+        yield batch
 
 
 def _parse_time(value) -> Optional[datetime]:
@@ -467,7 +483,7 @@ async def _pull_vehicle(
             # early picks up where it left off instead of sending positions again.
             observations.sort(key=lambda o: o["recorded_at"])
             stopped = False
-            for batch in generate_batches(observations, BATCH_SIZE):
+            for batch in _batches_by_time(observations, BATCH_SIZE):
                 if time.monotonic() >= deadline:
                     stopped = True
                     break
