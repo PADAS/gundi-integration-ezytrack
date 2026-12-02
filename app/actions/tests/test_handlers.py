@@ -40,7 +40,19 @@ def state(mocker):
     async def set_state(integration_id, action_id, state, source_id="no-source"):
         store[(action_id, source_id)] = state
 
-    manager = SimpleNamespace(get_state=get_state, set_state=set_state, store=store)
+    async def set_if_absent(integration_id, action_id, ttl_seconds, source_id="no-source"):
+        if (action_id, source_id) in store:
+            return False
+        store[(action_id, source_id)] = "1"
+        return True
+
+    async def delete_state(integration_id, action_id, source_id="no-source"):
+        store.pop((action_id, source_id), None)
+
+    manager = SimpleNamespace(
+        get_state=get_state, set_state=set_state, set_if_absent=set_if_absent,
+        delete_state=delete_state, store=store,
+    )
     mocker.patch.object(handlers, "state_manager", manager)
     return manager
 
@@ -132,7 +144,7 @@ async def test_first_run_signs_in_fetches_the_lookback_window_and_sends_position
     assert len(sent.await_args.kwargs["observations"]) == 2
     assert result["observations_sent"] == 2
     assert state.store[("pull_observations", "a1")]["latest_timestamp"]
-    assert "Sent 2 new positions from 1 of 1 vehicles in Chewore." == activity.await_args.kwargs["title"]
+    assert "Sent 2 new positions from 1 of 1 vehicle in Chewore." == activity.await_args.kwargs["title"]
 
 
 @pytest.mark.asyncio
@@ -202,7 +214,7 @@ async def test_one_vehicle_failing_does_not_stop_the_others(state, client, sent,
     titles = [c.kwargs["title"] for c in activity.await_args_list]
     assert "Couldn't get positions for Land Cruiser 1. Ezypro sent back an error: busy" in titles
     assert titles[-1] == (
-        "Sent 1 new positions from 1 of 2 vehicles in Chewore. "
+        "Sent 1 new position from 1 of 2 vehicles in Chewore. "
         "1 of 2 vehicles had a problem: Land Cruiser 1."
     )
 
@@ -256,7 +268,7 @@ async def test_when_every_vehicle_fails_the_summary_does_not_say_nothing_new(sta
     await run_pull()
 
     assert activity.await_args.kwargs["title"] == (
-        "No positions were sent from Chewore. 1 of 1 vehicles had a problem: Land Cruiser 1."
+        "No positions were sent from Chewore. 1 of 1 vehicle had a problem: Land Cruiser 1."
     )
 
 
@@ -270,3 +282,72 @@ async def test_a_vehicle_without_a_tracking_device_is_reported(state, client, se
     assert result["vehicles_with_errors"] == ["Land Cruiser 1"]
     titles = [c.kwargs["title"] for c in activity.await_args_list]
     assert "Couldn't get positions for Land Cruiser 1 because it has no tracking device in Ezypro." in titles
+
+
+@pytest.mark.asyncio
+async def test_a_second_run_is_skipped_while_the_first_is_still_running(state, client, sent, activity):
+    state.store[("pull_observations", "run-lock")] = "1"
+
+    result = await run_pull()
+
+    assert result == {"skipped": True}
+    client.get_assets.assert_not_awaited()
+    assert activity.await_args.kwargs["title"] == "Skipped this check because the previous one is still running."
+
+
+@pytest.mark.asyncio
+async def test_the_run_lock_is_released_even_when_the_run_fails(state, client, sent, activity):
+    client.sign_in.side_effect = EzytrackAuthError("nope", 401)
+
+    with pytest.raises(handlers.EzytrackSetupError):
+        await run_pull()
+
+    assert ("pull_observations", "run-lock") not in state.store
+
+
+@pytest.mark.asyncio
+async def test_positions_are_sent_oldest_first_and_progress_is_saved_after_each_batch(state, client, sent, activity, mocker):
+    mocker.patch.object(handlers, "BATCH_SIZE", 2)
+    newest, middle, oldest = point(1), point(2), point(3)
+    client.get_history.return_value = [newest, middle, oldest]  # Ezypro returns newest first
+    saved_after_each_send = []
+
+    async def send(observations, integration_id):
+        saved_after_each_send.append(state.store.get(("pull_observations", "a1")))
+
+    sent.side_effect = send
+
+    await run_pull()
+
+    batches = [c.kwargs["observations"] for c in sent.await_args_list]
+    times = [o["recorded_at"] for batch in batches for o in batch]
+    assert times == sorted(times)
+    assert [len(b) for b in batches] == [2, 1]
+    assert saved_after_each_send[1] == {"latest_timestamp": batches[0][-1]["recorded_at"]}
+    assert state.store[("pull_observations", "a1")] == {"latest_timestamp": times[-1]}
+
+
+@pytest.mark.asyncio
+async def test_incomplete_sign_in_settings_name_the_missing_field(state, client, sent, activity):
+    with pytest.raises(handlers.EzytrackSetupError) as error:
+        await run_pull(auth={"email": "fleet@example.org"})
+
+    assert "incomplete (password)" in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_a_vehicle_ezypro_cant_find_is_explained_as_a_missing_vehicle(state, client, sent, activity):
+    from app.actions.client import EzytrackNotFoundError
+    client.get_history.side_effect = EzytrackNotFoundError("That vehicle is not on this login", 404)
+
+    await run_pull()
+
+    titles = [c.kwargs["title"] for c in activity.await_args_list]
+    assert (
+        "Couldn't get positions for Land Cruiser 1. "
+        "Ezypro couldn't find this vehicle for the user Gundi signs in with."
+    ) in titles
+
+
+def test_long_lists_of_vehicle_names_are_shortened():
+    assert handlers._names([f"v{i}" for i in range(12)]) == "v0, v1, v2, v3, v4, v5, v6, v7, v8, v9 and 2 more"

@@ -136,3 +136,11 @@ def test_history_windows_never_exceed_31_days():
     assert windows[0][0] == end - timedelta(days=70)
     assert windows[-1][1] == end
     assert all(w_end - w_start <= timedelta(days=31) for w_start, w_end in windows)
+
+
+@pytest.mark.asyncio
+async def test_sign_in_without_integration_permission_raises_permission_error():
+    client = make_client(lambda r: httpx.Response(403, json={"status": False, "message": "Integration View required"}))
+
+    with pytest.raises(EzytrackPermissionError):
+        await client.sign_in("a@b.co", "pw")

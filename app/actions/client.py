@@ -102,7 +102,7 @@ class EzytrackClient:
                 raise EzytrackError(f"Could not reach Ezypro: {e}") from e
 
         body = _json_or_empty(response)
-        if response.status_code in (400, 401, 403):
+        if response.status_code in (400, 401):
             raise EzytrackAuthError(
                 body.get("message") or "Ezypro did not accept the email and password.",
                 status_code=response.status_code,

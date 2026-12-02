@@ -1,7 +1,8 @@
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
+import pydantic
 from gundi_core.events import LogLevel
 from gundi_core.schemas.v2 import Integration
 
@@ -27,7 +28,10 @@ logger = logging.getLogger(__name__)
 AUTH_ACTION_ID = "auth"
 PULL_ACTION_ID = "pull_observations"
 SESSION_STATE_ID = "session"
+RUN_LOCK_ID = "run-lock"
+RUN_LOCK_SECONDS = 15 * 60
 BATCH_SIZE = 200
+MAX_NAMES_IN_LOG = 10
 
 state_manager = IntegrationStateManager()
 
@@ -36,8 +40,22 @@ class EzytrackSetupError(Exception):
     """A problem the person setting up the integration needs to fix."""
 
 
-def friendly_error(error: Exception) -> str:
-    """Plain-English explanation of an Ezypro error, for the portal activity log."""
+def _count(number: int, word: str) -> str:
+    return f"{number} {word}" if number == 1 else f"{number} {word}s"
+
+
+def _names(names: List[str]) -> str:
+    shown = ", ".join(names[:MAX_NAMES_IN_LOG])
+    extra = len(names) - MAX_NAMES_IN_LOG
+    return f"{shown} and {extra} more" if extra > 0 else shown
+
+
+def friendly_error(error: Exception, missing: str = "organisation") -> str:
+    """Plain-English explanation of an Ezypro error, for the portal activity log.
+
+    `missing` names what a "not found" answer refers to: the organisation for
+    account-wide requests, or the vehicle for one vehicle's history.
+    """
     if isinstance(error, EzytrackTwoFactorRequired):
         return (
             "Ezypro asked for a sign-in code, because two-factor sign-in is on for this user. "
@@ -51,6 +69,8 @@ def friendly_error(error: Exception) -> str:
             "Tick Integration View for the user in Ezypro."
         )
     if isinstance(error, EzytrackNotFoundError):
+        if missing == "vehicle":
+            return "Ezypro couldn't find this vehicle for the user Gundi signs in with."
         return (
             "Ezypro couldn't find the organisation. "
             "Check the organisation name in the sign-in settings."
@@ -75,7 +95,14 @@ def _get_auth_config(integration: Integration) -> EzytrackAuthConfig:
             "Couldn't get positions because the Ezypro sign-in settings are missing. "
             "Add the email and password in the sign-in settings."
         )
-    return EzytrackAuthConfig.parse_obj(config.data)
+    try:
+        return EzytrackAuthConfig.parse_obj(config.data)
+    except pydantic.ValidationError as e:
+        fields = ", ".join(str(err["loc"][0]).replace("_", " ") for err in e.errors())
+        raise EzytrackSetupError(
+            f"Couldn't get positions because the Ezypro sign-in settings are incomplete ({fields}). "
+            "Fill them in the sign-in settings."
+        ) from e
 
 
 async def _sign_in(integration_id: str, client: EzytrackClient, auth: EzytrackAuthConfig) -> Tuple[str, str]:
@@ -129,7 +156,7 @@ async def action_auth(integration: Integration, action_config: EzytrackAuthConfi
     names = [a.get("name") or a.get("registrationNumber") or a.get("id") for a in assets]
     return {
         "valid_credentials": True,
-        "message": f"Signed in to Ezypro. Found {len(assets)} vehicles in {organisation}.",
+        "message": f"Signed in to Ezypro. Found {_count(len(assets), 'vehicle')} in {organisation}.",
         "organisation": organisation,
         "vehicles": names,
     }
@@ -186,6 +213,32 @@ def transform_point(point: dict, asset: dict) -> Optional[dict]:
 @activity_logger()
 async def action_pull_observations(integration: Integration, action_config: PullObservationsConfig):
     integration_id = str(integration.id)
+    # A first run can take several minutes. Don't start a second one meanwhile,
+    # or the same positions would be sent twice.
+    got_lock = await state_manager.set_if_absent(
+        integration_id=integration_id,
+        action_id=PULL_ACTION_ID,
+        source_id=RUN_LOCK_ID,
+        ttl_seconds=RUN_LOCK_SECONDS,
+    )
+    if not got_lock:
+        await log_action_activity(
+            integration_id=integration_id,
+            action_id=PULL_ACTION_ID,
+            level=LogLevel.INFO,
+            title="Skipped this check because the previous one is still running.",
+        )
+        return {"skipped": True}
+    try:
+        return await _pull_observations(integration, action_config)
+    finally:
+        await state_manager.delete_state(
+            integration_id=integration_id, action_id=PULL_ACTION_ID, source_id=RUN_LOCK_ID
+        )
+
+
+async def _pull_observations(integration: Integration, action_config: PullObservationsConfig) -> dict:
+    integration_id = str(integration.id)
     client = _client(integration)
     auth = _get_auth_config(integration)
 
@@ -236,47 +289,47 @@ async def action_pull_observations(integration: Integration, action_config: Pull
                 integration_id=integration_id,
                 action_id=PULL_ACTION_ID,
                 level=LogLevel.WARNING,
-                title=f"Couldn't get positions for {vehicle_name}. {friendly_error(e)}",
+                title=f"Couldn't get positions for {vehicle_name}. {friendly_error(e, missing='vehicle')}",
             )
             continue
 
         observations = []
-        latest = last_seen
         for point in points:
             observation = transform_point(point, asset)
             if not observation:
                 continue
-            recorded_at = _parse_time(observation["recorded_at"])
-            if last_seen and recorded_at <= last_seen:
+            if last_seen and _parse_time(observation["recorded_at"]) <= last_seen:
                 continue  # Already sent on an earlier run
             observations.append(observation)
-            latest = max(latest, recorded_at) if latest else recorded_at
-
         if not observations:
             continue
 
+        # Oldest first, saving progress after each batch, so a run that stops
+        # halfway picks up where it left off instead of sending positions again.
+        observations.sort(key=lambda o: o["recorded_at"])
         for batch in generate_batches(observations, BATCH_SIZE):
             await send_observations_to_gundi(observations=batch, integration_id=integration_id)
+            await state_manager.set_state(
+                integration_id=integration_id,
+                action_id=PULL_ACTION_ID,
+                source_id=asset_id,
+                state={"latest_timestamp": batch[-1]["recorded_at"]},
+            )
         observations_sent += len(observations)
         vehicles_with_data += 1
-        await state_manager.set_state(
-            integration_id=integration_id,
-            action_id=PULL_ACTION_ID,
-            source_id=asset_id,
-            state={"latest_timestamp": latest.isoformat()},
-        )
 
+    vehicles = _count(len(assets), "vehicle")
     if observations_sent:
         title = (
-            f"Sent {observations_sent} new positions from {vehicles_with_data} "
-            f"of {len(assets)} vehicles in {organisation}."
+            f"Sent {_count(observations_sent, 'new position')} from {vehicles_with_data} "
+            f"of {vehicles} in {organisation}."
         )
     elif failed_vehicles:
         title = f"No positions were sent from {organisation}."
     else:
-        title = f"No new positions from the {len(assets)} vehicles in {organisation} since the last check."
+        title = f"No new positions from the {vehicles} in {organisation} since the last check."
     if failed_vehicles:
-        title += f" {len(failed_vehicles)} of {len(assets)} vehicles had a problem: {', '.join(failed_vehicles)}."
+        title += f" {len(failed_vehicles)} of {vehicles} had a problem: {_names(failed_vehicles)}."
     await log_action_activity(
         integration_id=integration_id,
         action_id=PULL_ACTION_ID,
