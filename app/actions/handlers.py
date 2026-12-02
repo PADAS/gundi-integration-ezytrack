@@ -34,6 +34,7 @@ from app.services.errors import (
     IntegrationRateLimitError,
 )
 from app.services.gundi import send_observations_to_gundi
+from app.services.retry_policies import is_retryable_failure
 from app.services.state import IntegrationStateManager
 from app.services.utils import find_config_for_action
 
@@ -320,6 +321,8 @@ class _RunTotals:
     vehicles_with_data: int = 0
     failed_vehicles: List[str] = field(default_factory=list)
     unfinished_vehicles: List[str] = field(default_factory=list)
+    # One per vehicle whose history request failed (each vehicle stops at its first).
+    history_errors: List[EzytrackError] = field(default_factory=list)
 
 
 async def _pull_observations(integration: Integration, action_config: PullObservationsConfig) -> dict:
@@ -402,6 +405,7 @@ async def _pull_observations(integration: Integration, action_config: PullObserv
         level=LogLevel.WARNING if totals.failed_vehicles else LogLevel.INFO,
         title=title,
     )
+    _raise_if_every_vehicle_failed_for_now(len(tasks), totals)
     return {
         "organisation": organisation,
         "vehicles": len(assets),
@@ -410,6 +414,19 @@ async def _pull_observations(integration: Integration, action_config: PullObserv
         "vehicles_with_errors": totals.failed_vehicles,
         "vehicles_unfinished": totals.unfinished_vehicles,
     }
+
+
+def _raise_if_every_vehicle_failed_for_now(attempted: int, totals: _RunTotals) -> None:
+    """Fail the run so the runner retries it when Ezypro was briefly unavailable
+    (busy, down or unreachable) for every vehicle. Progress already saved stays."""
+    if not attempted or totals.observations_sent or len(totals.history_errors) != attempted:
+        return
+    errors = [
+        as_integration_error(e, prefix="Couldn't get positions for any vehicle from Ezypro.", missing="vehicle")
+        for e in totals.history_errors
+    ]
+    if all(is_retryable_failure(error) for error in errors):
+        raise errors[0] from totals.history_errors[0]
 
 
 async def _pull_vehicle(
@@ -466,6 +483,7 @@ async def _pull_vehicle(
             except EzytrackError as e:
                 logger.warning(f"History request failed for asset {asset_id}: {e}")
                 totals.failed_vehicles.append(vehicle_name)
+                totals.history_errors.append(e)
                 await log_action_activity(
                     integration_id=integration_id,
                     action_id=PULL_ACTION_ID,

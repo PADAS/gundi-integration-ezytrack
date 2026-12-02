@@ -391,7 +391,8 @@ async def test_one_vehicle_failing_does_not_stop_the_others(state, client, sent,
 async def test_when_every_vehicle_fails_the_summary_does_not_say_nothing_new(state, client, sent, activity):
     client.errors[ASSET["imei"]] = EzytrackError("Something went wrong.", 500)
 
-    await run_pull()
+    with pytest.raises(IntegrationBadResponseError):
+        await run_pull()
 
     assert titles(activity)[-1] == (
         "No positions were sent from Chewore. 1 of 1 vehicle had a problem: Land Cruiser 1."
@@ -626,3 +627,45 @@ def test_credentials_only_go_to_ezytracks_own_servers(base_url, expected):
     integration = SimpleNamespace(base_url=base_url)
 
     assert handlers._client(integration).base_url == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error, expected_type", [
+    (EzytrackError("Service unavailable", 503), IntegrationBadResponseError),
+    (EzytrackError("Too many requests", 429), IntegrationRateLimitError),
+    (EzytrackConnectionError("timeout"), IntegrationConnectionError),
+])
+async def test_when_ezypro_is_briefly_down_for_every_vehicle_the_run_fails_so_it_is_retried(
+    state, client, sent, activity, error, expected_type
+):
+    client.get_assets.return_value = [ASSET, {**ASSET, "id": "a2", "imei": "imei2", "name": "Hilux 2"}]
+    client.errors[ASSET["imei"]] = error
+    client.errors["imei2"] = error
+
+    with pytest.raises(expected_type) as raised:
+        await run_pull()
+
+    assert is_retryable_failure(raised.value) is True
+    assert str(raised.value).startswith("Couldn't get positions for any vehicle from Ezypro.")
+    assert titles(activity)[-1].startswith("No positions were sent from Chewore. 2 of 2 vehicles had a problem")
+    assert ("pull_observations", "run-lock") not in state.store
+
+
+@pytest.mark.asyncio
+async def test_a_run_where_only_some_vehicles_fail_for_now_still_succeeds(state, client, sent, activity):
+    client.get_assets.return_value = [ASSET, {**ASSET, "id": "a2", "imei": "imei2", "name": "Hilux 2"}]
+    client.errors[ASSET["imei"]] = EzytrackError("Service unavailable", 503)
+
+    result = await run_pull()
+
+    assert result["observations_sent"] == 2
+    assert result["vehicles_with_errors"] == ["Land Cruiser 1"]
+
+
+@pytest.mark.asyncio
+async def test_a_permanent_failure_on_every_vehicle_is_logged_not_retried(state, client, sent, activity):
+    client.errors[ASSET["imei"]] = EzytrackNotFoundError("That vehicle is not on this login", 404)
+
+    result = await run_pull()
+
+    assert result["vehicles_with_errors"] == ["Land Cruiser 1"]
