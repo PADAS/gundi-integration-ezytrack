@@ -21,7 +21,7 @@ from app.actions.client import (
     EzytrackTwoFactorRequired,
     history_windows,
 )
-from app.actions.configurations import EzytrackAuthConfig, PullObservationsConfig
+from app.actions.configurations import DEFAULT_SUBJECT_TYPE, EzytrackAuthConfig, PullObservationsConfig
 from app.actions.core import action_description, action_title
 from app.services.action_scheduler import crontab_schedule
 from app.services.activity_logger import activity_logger, log_action_activity
@@ -252,7 +252,7 @@ def _parse_time(value) -> Optional[datetime]:
     return parsed
 
 
-def transform_point(point: dict, asset: dict) -> Optional[dict]:
+def transform_point(point: dict, asset: dict, subject_type: str = DEFAULT_SUBJECT_TYPE) -> Optional[dict]:
     """Turn one Ezypro GPS point into a Gundi observation, or None if it has no position."""
     latitude, longitude = point.get("latitude"), point.get("longitude")
     recorded_at = _parse_time(point.get("timestamp"))
@@ -276,7 +276,7 @@ def transform_point(point: dict, asset: dict) -> Optional[dict]:
         "source": asset.get("imei") or point.get("imei") or asset.get("id"),
         "source_name": asset.get("name") or asset.get("registrationNumber") or asset.get("imei"),
         "type": "tracking-device",
-        "subject_type": "vehicle",
+        "subject_type": subject_type,
         "recorded_at": recorded_at.isoformat(),
         "location": {"lat": latitude, "lon": longitude},
         "additional": {k: v for k, v in additional.items() if v not in (None, "")},
@@ -352,7 +352,8 @@ async def _pull_observations(integration: Integration, action_config: PullObserv
         async with parallel:
             try:
                 await _pull_vehicle(
-                    integration_id, client, token, organisation, asset, first_run_start, now, deadline, totals
+                    integration_id, client, token, organisation, asset, first_run_start, now, deadline, totals,
+                    action_config.subject_type,
                 )
             except Exception as e:
                 # Keep the other vehicles going, and never leave them running
@@ -439,6 +440,7 @@ async def _pull_vehicle(
     now: datetime,
     deadline: float,
     totals: _RunTotals,
+    subject_type: str = DEFAULT_SUBJECT_TYPE,
 ):
     asset_id = str(asset.get("id"))
     vehicle_name = asset.get("name") or asset.get("registrationNumber") or asset_id
@@ -494,7 +496,7 @@ async def _pull_vehicle(
 
             observations = []
             for point in points:
-                observation = transform_point(point, asset)
+                observation = transform_point(point, asset, subject_type=subject_type)
                 if not observation:
                     continue
                 if last_seen and _parse_time(observation["recorded_at"]) <= last_seen:
