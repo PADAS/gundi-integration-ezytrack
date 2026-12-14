@@ -174,6 +174,30 @@ def test_actions_have_a_title_and_description():
         assert getattr(func, "action_description", None)
 
 
+@pytest.mark.parametrize("configured, expected", [(None, "vehicle"), ("", "vehicle"), ("  truck ", "truck")])
+def test_pull_config_subject_type_defaults_to_vehicle(configured, expected):
+    data = {} if configured is None else {"subject_type": configured}
+
+    assert PullObservationsConfig.parse_obj(data).subject_type == expected
+
+
+@pytest.mark.asyncio
+async def test_pull_observations_sends_the_configured_subject_type(state, client, sent, activity):
+    await handlers.action_pull_observations(
+        integration=make_integration(AUTH), action_config=PullObservationsConfig(subject_type="truck")
+    )
+
+    observations = [o for c in sent.await_args_list for o in c.kwargs["observations"]]
+    assert observations
+    assert {o["subject_type"] for o in observations} == {"truck"}
+
+
+def test_type_description_defaults_to_the_portal_text():
+    from app import settings
+
+    assert settings.INTEGRATION_TYPE_DESCRIPTION == "Patrol and support vehicle locations from EzyTrack."
+
+
 def test_long_lists_of_vehicle_names_are_shortened():
     assert handlers._names([f"v{i}" for i in range(12)]) == "v0, v1, v2, v3, v4, v5, v6, v7, v8, v9 and 2 more"
 
